@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Diagnostics;
 
 namespace GPhotosSyncer.Core;
@@ -47,42 +48,29 @@ public sealed class SyncExecutor
             }
         }
 
-        using var sem = new SemaphoreSlim(Math.Max(1, _opt.MaxParallelCopies));
-        var tasks = new List<Task>(plan.ToCopy.Count);
+        var parallelOptions = new ParallelOptions
+        {
+            MaxDegreeOfParallelism = Math.Max(1, _opt.MaxParallelCopies),
+            CancellationToken = ct
+        };
 
-        try
+        await Parallel.ForEachAsync(plan.ToCopy, parallelOptions, async (op, token) =>
         {
-            foreach (var op in plan.ToCopy)
+            try
             {
-                ct.ThrowIfCancellationRequested();
-                await sem.WaitAsync(ct).ConfigureAwait(false);
-                tasks.Add(Task.Run(async () =>
-                {
-                    try
-                    {
-                        Directory.CreateDirectory(Path.GetDirectoryName(op.DestPath)!);
-                        await CopyFileAsync(op.Source.AbsolutePath, op.DestPath, op.Source.LastWriteUtc,
-                            n => { Interlocked.Add(ref doneBytes, n); Emit(op.Source.RelPath, false); }, ct).ConfigureAwait(false);
-                        Interlocked.Increment(ref doneFiles);
-                        lock (result) { result.Copied++; result.CopiedBytes += op.Source.Size; }
-                        Emit(op.Source.RelPath, false);
-                    }
-                    catch (OperationCanceledException) { throw; }
-                    catch (Exception ex)
-                    {
-                        lock (result) result.Errors.Add($"{op.Source.RelPath}: {ex.Message}");
-                    }
-                    finally { sem.Release(); }
-                }, ct));
+                Directory.CreateDirectory(Path.GetDirectoryName(op.DestPath)!);
+                await CopyFileAsync(op.Source.AbsolutePath, op.DestPath, op.Source.LastWriteUtc,
+                    n => { Interlocked.Add(ref doneBytes, n); Emit(op.Source.RelPath, false); }, token).ConfigureAwait(false);
+                Interlocked.Increment(ref doneFiles);
+                lock (result) { result.Copied++; result.CopiedBytes += op.Source.Size; }
+                Emit(op.Source.RelPath, false);
             }
-        }
-        finally
-        {
-            // Always drain the copies we already started, even if dispatch was cancelled,
-            // so no detached task keeps writing files / racing on shared state after we return.
-            try { await Task.WhenAll(tasks).ConfigureAwait(false); }
-            catch { /* per-file errors already recorded; cancellation handled below */ }
-        }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex)
+            {
+                lock (result) result.Errors.Add(new SyncError(SyncErrorKind.Copy, op.Source.RelPath, ex.Message));
+            }
+        }).ConfigureAwait(false);
 
         ct.ThrowIfCancellationRequested();
 
@@ -101,7 +89,7 @@ public sealed class SyncExecutor
             }
             catch (Exception ex)
             {
-                lock (result) result.Errors.Add($"cuarentena {orphan.RelPath}: {ex.Message}");
+                lock (result) result.Errors.Add(new SyncError(SyncErrorKind.Quarantine, orphan.RelPath, ex.Message));
             }
         }
 
@@ -115,6 +103,7 @@ public sealed class SyncExecutor
     static async Task CopyFileAsync(string src, string dest, DateTime lastWriteUtc, Action<int> onChunk, CancellationToken ct)
     {
         var tmp = dest + ".synctmp";
+        var buffer = ArrayPool<byte>.Shared.Rent(BufferSize);
         try
         {
             await using (var input = new FileStream(src, FileMode.Open, FileAccess.Read, FileShare.Read, BufferSize,
@@ -122,7 +111,6 @@ public sealed class SyncExecutor
             await using (var output = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None, BufferSize,
                              FileOptions.Asynchronous))
             {
-                var buffer = new byte[BufferSize];
                 int read;
                 while ((read = await input.ReadAsync(buffer.AsMemory(0, BufferSize), ct).ConfigureAwait(false)) > 0)
                 {
@@ -138,6 +126,10 @@ public sealed class SyncExecutor
         {
             try { if (File.Exists(tmp)) File.Delete(tmp); } catch { /* best-effort cleanup */ }
             throw;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
         }
     }
 }

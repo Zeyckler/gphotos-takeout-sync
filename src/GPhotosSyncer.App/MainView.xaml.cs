@@ -2,6 +2,7 @@ using System.Linq;
 using GPhotosSyncer.App.ViewModels;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.Storage;
 
@@ -17,6 +18,15 @@ public sealed partial class MainView : UserControl
         RootGrid.DataContext = Vm; // enables the ElementName binding used by the "Quitar" buttons
     }
 
+    public void ApplyFallbackBackground()
+    {
+        if (Application.Current.Resources.TryGetValue("ApplicationPageBackgroundThemeBrush", out var brush)
+            && brush is Brush b)
+        {
+            RootGrid.Background = b;
+        }
+    }
+
     private void OnSourcesDragOver(object sender, DragEventArgs e)
     {
         if (e.DataView.Contains(StandardDataFormats.StorageItems))
@@ -24,7 +34,7 @@ public sealed partial class MainView : UserControl
             e.AcceptedOperation = DataPackageOperation.Copy;
             if (e.DragUIOverride is not null)
             {
-                e.DragUIOverride.Caption = "Añadir como origen";
+                e.DragUIOverride.Caption = Vm.Loc["Sources_DropCaption"];
                 e.DragUIOverride.IsContentVisible = true;
             }
         }

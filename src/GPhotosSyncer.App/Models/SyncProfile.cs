@@ -13,4 +13,7 @@ public sealed class SyncProfile
     public int DeletionIndex { get; set; }      // 0 add-only, 1 report, 2 quarantine, 3 mirror
     public int Parallel { get; set; } = 2;
     public string Language { get; set; } = "";  // empty = auto-detect from the OS
+    public int WindowWidth { get; set; }        // logical DIPs (0 = default)
+    public int WindowHeight { get; set; }       // logical DIPs (0 = default)
+    public bool WindowMaximized { get; set; }
 }

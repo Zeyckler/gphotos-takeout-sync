@@ -4,8 +4,8 @@ cd /d "%~dp0"
 
 where dotnet >nul 2>nul
 if errorlevel 1 (
-  echo No se encuentra 'dotnet'. Instala el .NET 9 SDK:
-  echo   winget install Microsoft.DotNet.SDK.9
+  echo No se encuentra 'dotnet'. Instala el .NET 10 SDK:
+  echo   winget install Microsoft.DotNet.SDK.10
   echo   o https://dotnet.microsoft.com/download
   echo.
   pause

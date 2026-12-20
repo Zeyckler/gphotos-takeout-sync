@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Security.Cryptography;
 
 namespace GPhotosSyncer.Core;
@@ -10,6 +11,8 @@ namespace GPhotosSyncer.Core;
 public sealed class SyncPlanner
 {
     const string TempSuffix = ".synctmp";
+    const int HashBufferSize = 256 * 1024;
+    static readonly char[] PathSeparators = [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar];
 
     readonly SyncOptions _opt;
 
@@ -18,9 +21,11 @@ public sealed class SyncPlanner
     public SyncPlan Build(
         IReadOnlyList<string> sourceBases,
         string destBase,
-        IProgress<string>? log = null,
+        IProgress<PlanProgress>? progress = null,
         CancellationToken ct = default)
     {
+        PathValidator.ThrowIfOverlapping(sourceBases, destBase);
+
         var plan = new SyncPlan();
 
         // 1) Merge sources into one index keyed by relative path.
@@ -31,7 +36,7 @@ public sealed class SyncPlanner
 
         for (int i = 0; i < sourceBases.Count; i++)
         {
-            log?.Report($"Escaneando origen {i + 1}/{sourceBases.Count}: {sourceBases[i]}");
+            progress?.Report(new PlanProgress(PlanProgressKind.ScanningSource, i + 1, sourceBases.Count, sourceBases[i]));
             foreach (var f in FileScanner.Enumerate(sourceBases[i], ct))
             {
                 var top = TopFolder(f.RelPath);
@@ -50,7 +55,8 @@ public sealed class SyncPlanner
                         plan.Conflicts.Add(new ConflictItem
                         {
                             RelPath = f.RelPath,
-                            Detail = $"Mismo nombre con tamaños distintos entre partes ({existing.Size} vs {f.Size} bytes)."
+                            ExistingSize = existing.Size,
+                            DuplicateSize = f.Size
                         });
                     // Keep the first occurrence; duplicate parts are expected to be identical.
                 }
@@ -62,7 +68,7 @@ public sealed class SyncPlanner
         }
 
         // 2) Compare each merged source file against the destination.
-        log?.Report("Comparando con el destino…");
+        progress?.Report(new PlanProgress(PlanProgressKind.ComparingDestination));
         foreach (var (rel, src) in merged)
         {
             ct.ThrowIfCancellationRequested();
@@ -71,7 +77,7 @@ public sealed class SyncPlanner
 
             if (dest is null)
                 plan.ToCopy.Add(new CopyOp { Source = src, DestPath = destPath, Reason = CopyReason.New });
-            else if (!SameFile(src, dest))
+            else if (!SameFile(src, dest, ct))
                 plan.ToCopy.Add(new CopyOp { Source = src, DestPath = destPath, Reason = CopyReason.Changed });
             else
                 plan.Unchanged.Add(src);
@@ -80,7 +86,7 @@ public sealed class SyncPlanner
         // 3) Orphans: destination files with no merged-source counterpart.
         if (_opt.Deletion != DeletionMode.AddOnly && Directory.Exists(destBase))
         {
-            log?.Report("Buscando huérfanos en el destino…");
+            progress?.Report(new PlanProgress(PlanProgressKind.ScanningOrphans));
             foreach (var d in FileScanner.Enumerate(destBase, ct))
             {
                 var top = TopFolder(d.RelPath);
@@ -98,12 +104,12 @@ public sealed class SyncPlanner
 
                 bool inDeletionZone = top is not null && sourceTopFolders.Contains(top);
                 OrphanAction action;
-                string? note = null;
+                OrphanReason reason;
 
                 if (!inDeletionZone && !_opt.DeleteDestOnlyFolders)
                 {
                     action = OrphanAction.Protected;
-                    note = "Carpeta sólo en destino (protegida).";
+                    reason = OrphanReason.ProtectedDestOnly;
                 }
                 else
                 {
@@ -114,8 +120,9 @@ public sealed class SyncPlanner
                         DeletionMode.Mirror => _opt.AllPartsPresent ? OrphanAction.Quarantine : OrphanAction.Report,
                         _ => OrphanAction.Report
                     };
-                    if (_opt.Deletion == DeletionMode.Mirror && !_opt.AllPartsPresent)
-                        note = "Modo espejo sin confirmar las 7 partes: sólo se reporta.";
+                    reason = _opt.Deletion == DeletionMode.Mirror && !_opt.AllPartsPresent
+                        ? OrphanReason.MirrorRequiresAllParts
+                        : OrphanReason.InDeletionZone;
                 }
 
                 plan.Orphans.Add(new OrphanOp
@@ -124,7 +131,7 @@ public sealed class SyncPlanner
                     RelPath = d.RelPath,
                     Size = d.Size,
                     Action = action,
-                    Note = note
+                    Reason = reason
                 });
             }
         }
@@ -134,7 +141,7 @@ public sealed class SyncPlanner
 
     static string? TopFolder(string relPath)
     {
-        int idx = relPath.IndexOfAny(new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar });
+        int idx = relPath.IndexOfAny(PathSeparators);
         return idx < 0 ? null : relPath[..idx];
     }
 
@@ -150,26 +157,45 @@ public sealed class SyncPlanner
         catch { return null; }
     }
 
-    bool SameFile(ScannedFile src, FileInfo dest)
+    bool SameFile(ScannedFile src, FileInfo dest, CancellationToken ct)
     {
         if (src.Size != dest.Length) return false;
         return _opt.Comparison switch
         {
             ComparisonMode.NameSize => true,
             ComparisonMode.NameSizeDate => Math.Abs((src.LastWriteUtc - dest.LastWriteTimeUtc).TotalSeconds) <= 2,
-            ComparisonMode.Hash => HashEquals(src.AbsolutePath, dest.FullName),
+            ComparisonMode.Hash => HashEquals(src.AbsolutePath, dest.FullName, ct),
             _ => true
         };
     }
 
-    static bool HashEquals(string a, string b)
+    static bool HashEquals(string a, string b, CancellationToken ct)
     {
-        using var fa = File.OpenRead(a);
-        using var fb = File.OpenRead(b);
         Span<byte> ha = stackalloc byte[32];
         Span<byte> hb = stackalloc byte[32];
-        SHA256.HashData(fa, ha);
-        SHA256.HashData(fb, hb);
+        ComputeSha256(a, ha, ct);
+        ComputeSha256(b, hb, ct);
         return ha.SequenceEqual(hb);
+    }
+
+    static void ComputeSha256(string path, Span<byte> destination, CancellationToken ct)
+    {
+        using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        using var fs = File.OpenRead(path);
+        var buffer = ArrayPool<byte>.Shared.Rent(HashBufferSize);
+        try
+        {
+            int read;
+            while ((read = fs.Read(buffer, 0, HashBufferSize)) > 0)
+            {
+                ct.ThrowIfCancellationRequested();
+                hasher.AppendData(buffer, 0, read);
+            }
+            hasher.GetHashAndReset(destination);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
     }
 }

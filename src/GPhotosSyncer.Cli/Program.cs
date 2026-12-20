@@ -11,11 +11,11 @@ using GPhotosSyncer.Core;
 //          --keep-json   --include-trash   --comparison namesize|namesizedate|hash
 //          --parallel <n>
 
-return Cli.Run(args);
+return await Cli.RunAsync(args);
 
 static class Cli
 {
-    public static int Run(string[] args)
+    public static async Task<int> RunAsync(string[] args)
     {
         if (args.Length == 0) { Usage(); return 1; }
 
@@ -44,6 +44,13 @@ static class Cli
         }
         Console.WriteLine($"  destino → {dest}");
         Console.WriteLine();
+
+        var overlap = PathValidator.FindOverlap(bases, dest);
+        if (overlap is not null)
+        {
+            Console.Error.WriteLine($"ERROR: {FormatOverlap(overlap)}");
+            return 1;
+        }
 
         var options = new SyncOptions
         {
@@ -76,42 +83,62 @@ static class Cli
                           + $"paralelo={options.MaxParallelCopies}");
         Console.WriteLine(new string('-', 70));
 
-        var sw = Stopwatch.StartNew();
-        var planner = new SyncPlanner(options);
-        var plan = planner.Build(bases, dest, new Progress<string>(m => Console.WriteLine($"… {m}")));
-        sw.Stop();
-
-        PrintPlan(plan, options, sw.Elapsed);
-
-        if (cmd == "analyze")
+        using var cts = new CancellationTokenSource();
+        ConsoleCancelEventHandler cancelHandler = (_, e) =>
         {
-            Console.WriteLine("\n(analyze = simulación; no se ha escrito nada.)");
-            return 0;
+            e.Cancel = true;
+            cts.Cancel();
+        };
+        Console.CancelKeyPress += cancelHandler;
+
+        try
+        {
+            var sw = Stopwatch.StartNew();
+            var planner = new SyncPlanner(options);
+            var plan = planner.Build(bases, dest, new Progress<PlanProgress>(pr => Console.WriteLine($"… {FormatPlanProgress(pr)}")), cts.Token);
+            sw.Stop();
+
+            PrintPlan(plan, options, sw.Elapsed);
+
+            if (cmd == "analyze")
+            {
+                Console.WriteLine("\n(analyze = simulación; no se ha escrito nada.)");
+                return 0;
+            }
+
+            // cmd == sync
+            if (!p.Has("--yes"))
+            {
+                Console.WriteLine("\nPara EJECUTAR esta sincronización vuelve a lanzar el comando añadiendo  --yes");
+                return 0;
+            }
+
+            Console.WriteLine("\nEjecutando…");
+            var executor = new SyncExecutor(options);
+            var progress = new Progress<SyncProgress>(pr =>
+            {
+                var pct = pr.BytesTotal == 0 ? 100 : (int)(100.0 * pr.BytesDone / pr.BytesTotal);
+                Console.Write($"\r  {pct,3}%  {pr.FilesDone}/{pr.FilesTotal} archivos  "
+                              + $"{Fmt(pr.BytesDone)}/{Fmt(pr.BytesTotal)}  {Fmt((long)pr.BytesPerSecond)}/s        ");
+            });
+            var result = await executor.ExecuteAsync(plan, dest, progress, cts.Token);
+            Console.WriteLine();
+            Console.WriteLine(new string('-', 70));
+            Console.WriteLine($"Copiados:     {result.Copied} ({Fmt(result.CopiedBytes)})");
+            Console.WriteLine($"Cuarentena:   {result.Quarantined} ({Fmt(result.QuarantinedBytes)})");
+            Console.WriteLine($"Errores:      {result.Errors.Count}");
+            foreach (var e in result.Errors.Take(20)) Console.WriteLine($"   ! {FormatSyncError(e)}");
+            return result.Errors.Count == 0 ? 0 : 2;
         }
-
-        // cmd == sync
-        if (!p.Has("--yes"))
+        catch (OperationCanceledException)
         {
-            Console.WriteLine("\nPara EJECUTAR esta sincronización vuelve a lanzar el comando añadiendo  --yes");
-            return 0;
+            Console.Error.WriteLine("\nOperación cancelada.");
+            return 130;
         }
-
-        Console.WriteLine("\nEjecutando…");
-        var executor = new SyncExecutor(options);
-        var progress = new Progress<SyncProgress>(pr =>
+        finally
         {
-            var pct = pr.BytesTotal == 0 ? 100 : (int)(100.0 * pr.BytesDone / pr.BytesTotal);
-            Console.Write($"\r  {pct,3}%  {pr.FilesDone}/{pr.FilesTotal} archivos  "
-                          + $"{Fmt(pr.BytesDone)}/{Fmt(pr.BytesTotal)}  {Fmt((long)pr.BytesPerSecond)}/s        ");
-        });
-        var result = executor.ExecuteAsync(plan, dest, progress).GetAwaiter().GetResult();
-        Console.WriteLine();
-        Console.WriteLine(new string('-', 70));
-        Console.WriteLine($"Copiados:     {result.Copied} ({Fmt(result.CopiedBytes)})");
-        Console.WriteLine($"Cuarentena:   {result.Quarantined} ({Fmt(result.QuarantinedBytes)})");
-        Console.WriteLine($"Errores:      {result.Errors.Count}");
-        foreach (var e in result.Errors.Take(20)) Console.WriteLine($"   ! {e}");
-        return result.Errors.Count == 0 ? 0 : 2;
+            Console.CancelKeyPress -= cancelHandler;
+        }
     }
 
     static void PrintPlan(SyncPlan plan, SyncOptions opt, TimeSpan elapsed)
@@ -135,7 +162,7 @@ static class Cli
             Console.WriteLine();
             Console.WriteLine("  HUÉRFANOS (en destino, sin equivalente en el origen fusionado):");
             Console.WriteLine($"    zona espejo · .json a limpiar:      {b.ZoneJson.Count,7}  ({Fmt(b.ZoneJsonBytes)})");
-            Console.WriteLine($"    zona espejo · MEDIA:                {b.ZoneMedia.Count,7}  ({Fmt(b.ZoneMediaBytes)})  <- ¡sólo borrar con las 7 partes!");
+            Console.WriteLine($"    zona espejo · MEDIA:                {b.ZoneMedia.Count,7}  ({Fmt(b.ZoneMediaBytes)})  <- ¡sólo borrar con todas las partes!");
             Console.WriteLine($"    protegidos · carpetas sólo-destino: {b.DestOnly.Count,7}  ({Fmt(b.DestOnlyBytes)})");
             Console.WriteLine($"    acción actual sobre la zona espejo: {(willMove ? "MOVER a cuarentena" : "sólo reportar")}");
 
@@ -143,8 +170,31 @@ static class Cli
             Sample("CARPETAS SÓLO-DESTINO (muestra — protegidas)", b.DestOnly.Take(6).Select(o => o.RelPath));
         }
 
-        Sample("CONFLICTOS", plan.Conflicts.Take(8).Select(c => $"{c.RelPath}  — {c.Detail}"));
+        Sample("CONFLICTOS", plan.Conflicts.Take(8).Select(c =>
+            $"{c.RelPath}  — mismo nombre con tamaños distintos entre partes ({c.ExistingSize} vs {c.DuplicateSize} bytes)"));
     }
+
+    static string FormatPlanProgress(PlanProgress p) => p.Kind switch
+    {
+        PlanProgressKind.ScanningSource => $"Escaneando origen {p.SourceIndex}/{p.SourceCount}: {p.SourcePath}",
+        PlanProgressKind.ComparingDestination => "Comparando con el destino…",
+        PlanProgressKind.ScanningOrphans => "Buscando huérfanos en el destino…",
+        _ => ""
+    };
+
+    static string FormatSyncError(SyncError e) => e.Kind switch
+    {
+        SyncErrorKind.Quarantine => $"cuarentena {e.RelPath}: {e.Message}",
+        _ => $"{e.RelPath}: {e.Message}"
+    };
+
+    static string FormatOverlap(PathOverlapResult overlap) => overlap.Kind switch
+    {
+        PathOverlapKind.SameDirectory => $"el origen y el destino no pueden ser la misma carpeta ({overlap.DestPath}).",
+        PathOverlapKind.DestinationInsideSource => $"el destino no puede estar dentro de una carpeta de origen ({overlap.SourcePath}).",
+        PathOverlapKind.SourceInsideDestination => $"una carpeta de origen no puede estar dentro de la carpeta de destino ({overlap.SourcePath}).",
+        _ => "el origen y el destino no pueden solaparse."
+    };
 
     static void Sample(string title, IEnumerable<string> items)
     {
@@ -166,7 +216,7 @@ static class Cli
 
 Opciones:
   --deletion addonly|report|quarantine|mirror   (def. addonly)
-  --all-parts            confirma que están las 7 partes (necesario para mirror real)
+  --all-parts            confirma que están todas las partes (necesario para mirror real)
   --delete-dest-only     incluye carpetas que sólo existen en destino (PELIGRO)
   --keep-json            NO omitir los .json
   --include-trash        incluir la carpeta Papelera/Trash
@@ -190,14 +240,16 @@ sealed class ArgParser
 
     public bool Has(string flag) => Array.IndexOf(_a, flag) >= 0;
 
-    /// <summary>Values following <paramref name="flag"/> up to the next --option.</summary>
+    /// <summary>Values following <paramref name="flag"/> up to the next --option (supports repeated flags).</summary>
     public List<string> GetMulti(string flag)
     {
         var result = new List<string>();
-        int i = Array.IndexOf(_a, flag);
-        if (i < 0) return result;
-        for (int j = i + 1; j < _a.Length && !_a[j].StartsWith("--"); j++)
-            result.Add(_a[j]);
+        for (int i = 0; i < _a.Length; i++)
+        {
+            if (_a[i] != flag) continue;
+            for (int j = i + 1; j < _a.Length && !_a[j].StartsWith("--"); j++)
+                result.Add(_a[j]);
+        }
         return result;
     }
 }

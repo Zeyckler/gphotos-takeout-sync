@@ -1,27 +1,100 @@
 using System.Runtime.InteropServices;
 using Microsoft.UI;
+using Microsoft.UI.Composition.SystemBackdrops;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.Windows.Storage.Pickers;
 using Windows.Graphics;
-using Windows.Storage.Pickers;
 
 namespace GPhotosSyncer.App;
 
 public sealed partial class MainWindow : Window
 {
+    const int DefaultLogicalWidth = 1040;
+    const int DefaultLogicalHeight = 820;
+    const int MinLogicalWidth = 520;
+    const int MinLogicalHeight = 520;
+
     public MainWindow()
     {
         InitializeComponent();
         Title = "GPhotos Takeout Sync";
 
-        // The folder picker lives here because unpackaged pickers need the window HWND.
+        // The folder picker lives here because desktop pickers need the window's WindowId.
         View.Vm.PickFolder = PickFolderAsync;
 
-        var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
-        var windowId = Win32Interop.GetWindowIdFromWindow(hwnd);
-        var appWindow = AppWindow.GetFromWindowId(windowId);
-        appWindow.Resize(new SizeInt32(960, 840));
-        TrySetWindowIcon(appWindow);
+        ApplyWindowBounds();
+
+        if (MicaController.IsSupported())
+            SystemBackdrop = new MicaBackdrop();
+        else if (DesktopAcrylicController.IsSupported())
+            SystemBackdrop = new DesktopAcrylicBackdrop();
+        else
+            View.ApplyFallbackBackground();
+
+        TrySetWindowIcon(AppWindow);
+
+        AppWindow.Changed += (_, args) =>
+        {
+            if (args.DidSizeChange || args.DidPresenterChange)
+                TrackWindowBounds();
+        };
+
+        Closed += (_, _) =>
+        {
+            TrackWindowBounds();
+            View.Vm.Shutdown();
+        };
+    }
+
+    private void ApplyWindowBounds()
+    {
+        var scale = GetScaleFactor();
+        var workArea = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Primary).WorkArea;
+
+        int minW = (int)Math.Round(MinLogicalWidth * scale);
+        int minH = (int)Math.Round(MinLogicalHeight * scale);
+        int logicalW = View.Vm.WindowWidth > 0 ? View.Vm.WindowWidth : DefaultLogicalWidth;
+        int logicalH = View.Vm.WindowHeight > 0 ? View.Vm.WindowHeight : DefaultLogicalHeight;
+
+        int maxW = Math.Max(minW, workArea.Width - 40);
+        int maxH = Math.Max(minH, workArea.Height - 40);
+        int finalW = Math.Clamp((int)Math.Round(logicalW * scale), minW, maxW);
+        int finalH = Math.Clamp((int)Math.Round(logicalH * scale), minH, maxH);
+
+        AppWindow.Resize(new SizeInt32(finalW, finalH));
+
+        if (AppWindow.Presenter is OverlappedPresenter presenter)
+        {
+            presenter.PreferredMinimumWidth = Math.Min(minW, workArea.Width);
+            presenter.PreferredMinimumHeight = Math.Min(minH, workArea.Height);
+            if (View.Vm.WindowMaximized)
+                presenter.Maximize();
+        }
+    }
+
+    private void TrackWindowBounds()
+    {
+        if (AppWindow.Presenter is not OverlappedPresenter presenter) return;
+        if (presenter.State == OverlappedPresenterState.Minimized) return;
+
+        View.Vm.WindowMaximized = presenter.State == OverlappedPresenterState.Maximized;
+        if (presenter.State == OverlappedPresenterState.Restored
+            && AppWindow.Size.Width > 0
+            && AppWindow.Size.Height > 0)
+        {
+            var scale = GetScaleFactor();
+            View.Vm.WindowWidth = (int)Math.Round(AppWindow.Size.Width / scale);
+            View.Vm.WindowHeight = (int)Math.Round(AppWindow.Size.Height / scale);
+        }
+    }
+
+    private double GetScaleFactor()
+    {
+        var hwnd = Win32Interop.GetWindowFromWindowId(AppWindow.Id);
+        var dpi = GetDpiForWindow(hwnd);
+        return dpi > 0 ? dpi / 96.0 : 1.0;
     }
 
     // Kept alive for the process lifetime: AppWindow.SetIcon does not duplicate the HICON,
@@ -47,21 +120,23 @@ public sealed partial class MainWindow : Window
         catch { /* the icon is cosmetic — never fail startup over it */ }
     }
 
-    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
-    private static extern uint ExtractIconEx(string file, int index, out IntPtr largeIcon, out IntPtr smallIcon, uint count);
+    [LibraryImport("user32.dll")]
+    private static partial uint GetDpiForWindow(IntPtr hwnd);
 
-    [DllImport("user32.dll")]
-    private static extern bool DestroyIcon(IntPtr hIcon);
+    [LibraryImport("shell32.dll", EntryPoint = "ExtractIconExW", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial uint ExtractIconEx(string file, int index, out IntPtr largeIcon, out IntPtr smallIcon, uint count);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool DestroyIcon(IntPtr hIcon);
 
     private async Task<string?> PickFolderAsync()
     {
-        var picker = new FolderPicker { SuggestedStartLocation = PickerLocationId.ComputerFolder };
-        picker.FileTypeFilter.Add("*");
-
-        var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
-        WinRT.Interop.InitializeWithWindow.Initialize(picker, hwnd);
-
-        var folder = await picker.PickSingleFolderAsync();
-        return folder?.Path;
+        var picker = new FolderPicker(AppWindow.Id)
+        {
+            SuggestedStartLocation = PickerLocationId.ComputerFolder
+        };
+        var result = await picker.PickSingleFolderAsync();
+        return result?.Path;
     }
 }

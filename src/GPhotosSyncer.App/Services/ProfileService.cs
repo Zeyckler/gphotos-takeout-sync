@@ -5,6 +5,8 @@ namespace GPhotosSyncer.App.Services;
 
 public sealed class ProfileService
 {
+    private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
+
     static string FilePath => Path.Combine(AppContext.BaseDirectory, "gpsync.profile.json");
 
     public SyncProfile? Load()
@@ -22,7 +24,7 @@ public sealed class ProfileService
     {
         try
         {
-            var json = JsonSerializer.Serialize(profile, new JsonSerializerOptions { WriteIndented = true });
+            var json = JsonSerializer.Serialize(profile, JsonOptions);
             // Write to a temp file then move into place so an interrupted write can never
             // truncate/corrupt the existing profile.
             var tmp = FilePath + ".tmp";

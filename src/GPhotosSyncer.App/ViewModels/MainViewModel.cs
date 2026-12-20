@@ -27,49 +27,121 @@ public sealed partial class MainViewModel : ObservableObject
     public ObservableCollection<SourceItem> Sources { get; } = new();
     public ObservableCollection<string> Log { get; } = new();
 
+    public IReadOnlyList<LocalizedOption> ComparisonOptions { get; } =
+    [
+        new("Cmp_NameSize"),
+        new("Cmp_NameSizeDate"),
+        new("Cmp_Hash")
+    ];
+
+    public IReadOnlyList<LocalizedOption> DeletionOptions { get; } =
+    [
+        new("Del_AddOnly"),
+        new("Del_Report"),
+        new("Del_Quarantine"),
+        new("Del_Mirror")
+    ];
+
     /// <summary>Exposed so XAML can bind localized strings via {Binding Loc[Key]}.</summary>
     public Localizer Loc => Localizer.Instance;
 
-    /// <summary>Supplied by the View — the folder picker needs the window HWND.</summary>
+    /// <summary>Supplied by the View — the folder picker needs the window's WindowId.</summary>
     public Func<Task<string?>>? PickFolder { get; set; }
+
+    public int WindowWidth { get; set; }
+    public int WindowHeight { get; set; }
+    public bool WindowMaximized { get; set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanAnalyze))]
-    private string _destination = "";
+    [NotifyCanExecuteChangedFor(nameof(AnalyzeCommand))]
+    public partial string Destination { get; set; }
 
-    [ObservableProperty] private bool _skipJson = true;
-    [ObservableProperty] private bool _excludeTrash = true;
-    [ObservableProperty] private int _comparisonIndex;
+    [ObservableProperty] public partial bool SkipJson { get; set; }
+    [ObservableProperty] public partial bool ExcludeTrash { get; set; }
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(SelectedComparison))]
+    public partial int ComparisonIndex { get; set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsMirror))]
     [NotifyPropertyChangedFor(nameof(ShowOrphans))]
-    private int _deletionIndex;
+    [NotifyPropertyChangedFor(nameof(SelectedDeletion))]
+    public partial int DeletionIndex { get; set; }
 
-    [ObservableProperty] private bool _allPartsPresent;
-    [ObservableProperty] private bool _deleteDestOnly;
-    [ObservableProperty] private double _parallelCopies = 2;
+    [ObservableProperty] public partial bool AllPartsPresent { get; set; }
+    [ObservableProperty] public partial bool DeleteDestOnly { get; set; }
+    [ObservableProperty] public partial double ParallelCopies { get; set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanAnalyze))]
     [NotifyPropertyChangedFor(nameof(CanSync))]
     [NotifyPropertyChangedFor(nameof(NotBusy))]
-    private bool _isBusy;
+    [NotifyCanExecuteChangedFor(nameof(AnalyzeCommand))]
+    [NotifyCanExecuteChangedFor(nameof(SyncCommand))]
+    [NotifyCanExecuteChangedFor(nameof(CancelCommand))]
+    public partial bool IsBusy { get; set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanSync))]
-    private bool _hasPlan;
+    [NotifyCanExecuteChangedFor(nameof(SyncCommand))]
+    public partial bool HasPlan { get; set; }
 
-    [ObservableProperty] private string _statusText = "";
-    [ObservableProperty] private double _progressValue;
-    [ObservableProperty] private bool _progressActive;
+    [ObservableProperty] public partial string StatusText { get; set; }
+    [ObservableProperty] public partial double ProgressValue { get; set; }
+    [ObservableProperty] public partial bool ProgressActive { get; set; }
+    [ObservableProperty] public partial bool ProgressIndeterminate { get; set; }
 
-    [ObservableProperty] private string _summaryCopy = "";
-    [ObservableProperty] private string _summaryUnchanged = "";
-    [ObservableProperty] private string _summaryJson = "";
-    [ObservableProperty] private string _summaryZoneMedia = "";
-    [ObservableProperty] private string _summaryProtected = "";
-    [ObservableProperty] private string _summaryConflicts = "";
+    [ObservableProperty] public partial string SummaryCopy { get; set; }
+    [ObservableProperty] public partial string SummaryUnchanged { get; set; }
+    [ObservableProperty] public partial string SummaryJson { get; set; }
+    [ObservableProperty] public partial string SummaryZoneMedia { get; set; }
+    [ObservableProperty] public partial string SummaryProtected { get; set; }
+    [ObservableProperty] public partial string SummaryConflicts { get; set; }
+
+    public LanguageOption SelectedLanguage
+    {
+        get => Loc.Languages.FirstOrDefault(l => l.Code == Loc.Language) ?? Loc.Languages[0];
+        set
+        {
+            if (value is not null && Loc.Language != value.Code)
+                Loc.Language = value.Code;
+        }
+    }
+
+    public LocalizedOption SelectedComparison
+    {
+        get => ComparisonOptions[Math.Clamp(ComparisonIndex, 0, ComparisonOptions.Count - 1)];
+        set
+        {
+            if (value is null) return;
+            for (int i = 0; i < ComparisonOptions.Count; i++)
+            {
+                if (ReferenceEquals(ComparisonOptions[i], value))
+                {
+                    ComparisonIndex = i;
+                    return;
+                }
+            }
+        }
+    }
+
+    public LocalizedOption SelectedDeletion
+    {
+        get => DeletionOptions[Math.Clamp(DeletionIndex, 0, DeletionOptions.Count - 1)];
+        set
+        {
+            if (value is null) return;
+            for (int i = 0; i < DeletionOptions.Count; i++)
+            {
+                if (ReferenceEquals(DeletionOptions[i], value))
+                {
+                    DeletionIndex = i;
+                    return;
+                }
+            }
+        }
+    }
 
     public bool IsMirror => DeletionIndex == 3;
     public bool ShowOrphans => DeletionIndex != 0;
@@ -82,9 +154,22 @@ public sealed partial class MainViewModel : ObservableObject
 
     public MainViewModel()
     {
+        Destination = "";
+        SkipJson = true;
+        ExcludeTrash = true;
+        ParallelCopies = 2;
+        StatusText = "";
+        SummaryCopy = "";
+        SummaryUnchanged = "";
+        SummaryJson = "";
+        SummaryZoneMedia = "";
+        SummaryProtected = "";
+        SummaryConflicts = "";
+
         Sources.CollectionChanged += (_, _) =>
         {
             OnPropertyChanged(nameof(CanAnalyze));
+            AnalyzeCommand.NotifyCanExecuteChanged();
             InvalidatePlan();
         };
         LoadProfile();
@@ -92,9 +177,21 @@ public sealed partial class MainViewModel : ObservableObject
         Localizer.Instance.PropertyChanged += OnLocaleChanged;
     }
 
+    public void Shutdown()
+    {
+        _cts?.Cancel();
+        _cts?.Dispose();
+        _cts = null;
+        Localizer.Instance.PropertyChanged -= OnLocaleChanged;
+        SaveProfile();
+    }
+
     void OnLocaleChanged(object? sender, PropertyChangedEventArgs e)
     {
         if (e.PropertyName != nameof(Localizer.Language)) return;
+        OnPropertyChanged(nameof(SelectedLanguage));
+        foreach (var opt in ComparisonOptions) opt.Refresh();
+        foreach (var opt in DeletionOptions) opt.Refresh();
         SaveProfile();
         if (!IsBusy && !HasPlan) StatusText = L("Status_Ready");
     }
@@ -173,21 +270,33 @@ public sealed partial class MainViewModel : ObservableObject
         if (!string.IsNullOrWhiteSpace(path)) Destination = path;
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanAnalyze))]
     private async Task AnalyzeAsync()
     {
         if (!CanAnalyze) return;
+
+        var bases = Sources.Select(s => s.ResolvedBase).ToList();
+        var dest = Destination;
+
+        var overlap = PathValidator.FindOverlap(bases, dest);
+        if (overlap is not null)
+        {
+            StatusText = L("Status_InvalidPaths");
+            AddLog("ERROR: " + FormatOverlap(overlap));
+            return;
+        }
+
         IsBusy = true;
+        ProgressActive = true;
+        ProgressIndeterminate = true;
         HasPlan = false;
         _plan = null;
         StatusText = L("Status_Analyzing");
         ResetCts();
 
         var opts = BuildOptions();
-        var bases = Sources.Select(s => s.ResolvedBase).ToList();
-        var dest = Destination;
         var token = _cts!.Token;
-        var log = new Progress<string>(AddLog);
+        var log = new Progress<PlanProgress>(p => AddLog(FormatPlanProgress(p)));
 
         try
         {
@@ -200,14 +309,20 @@ public sealed partial class MainViewModel : ObservableObject
         }
         catch (OperationCanceledException) { StatusText = L("Status_AnalysisCancelled"); AddLog(StatusText); }
         catch (Exception ex) { StatusText = L("Status_AnalysisError"); AddLog("ERROR: " + ex.Message); }
-        finally { IsBusy = false; }
+        finally
+        {
+            IsBusy = false;
+            ProgressActive = false;
+            ProgressIndeterminate = false;
+        }
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanSync))]
     private async Task SyncAsync()
     {
         if (_plan is null || IsBusy) return;
         IsBusy = true;
+        ProgressIndeterminate = false;
         ProgressActive = true;
         ProgressValue = 0;
         StatusText = L("Status_Syncing");
@@ -224,7 +339,7 @@ public sealed partial class MainViewModel : ObservableObject
             var result = await new SyncExecutor(opts).ExecuteAsync(plan, dest, progress, token);
             AddLog(Localizer.Instance.Format("Log_SyncResult",
                 result.Copied, Fmt(result.CopiedBytes), result.Quarantined, Fmt(result.QuarantinedBytes), result.Errors.Count));
-            foreach (var e in result.Errors.Take(10)) AddLog("  ! " + e);
+            foreach (var e in result.Errors.Take(10)) AddLog("  ! " + FormatSyncError(e));
             StatusText = result.Errors.Count == 0
                 ? L("Status_SyncDone")
                 : Localizer.Instance.Format("Status_SyncDoneErrors", result.Errors.Count);
@@ -236,7 +351,7 @@ public sealed partial class MainViewModel : ObservableObject
         finally { IsBusy = false; ProgressActive = false; SaveProfile(); }
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(IsBusy))]
     private void Cancel() => _cts?.Cancel();
 
     void ResetCts()
@@ -309,6 +424,9 @@ public sealed partial class MainViewModel : ObservableObject
         DeletionIndex = Math.Clamp(p.DeletionIndex, 0, 3);
         ParallelCopies = p.Parallel < 1 ? 2 : Math.Min(p.Parallel, 16);
         if (!string.IsNullOrWhiteSpace(p.Language)) Localizer.Instance.Language = p.Language;
+        WindowWidth = p.WindowWidth;
+        WindowHeight = p.WindowHeight;
+        WindowMaximized = p.WindowMaximized;
         foreach (var s in p.Sources) Sources.Add(new SourceItem(s));
     }
 
@@ -323,9 +441,34 @@ public sealed partial class MainViewModel : ObservableObject
             ComparisonIndex = ComparisonIndex,
             DeletionIndex = DeletionIndex,
             Parallel = ParallelValue,
-            Language = Localizer.Instance.Language
+            Language = Localizer.Instance.Language,
+            WindowWidth = WindowWidth,
+            WindowHeight = WindowHeight,
+            WindowMaximized = WindowMaximized
         });
     }
+
+    static string FormatPlanProgress(PlanProgress p) => p.Kind switch
+    {
+        PlanProgressKind.ScanningSource => Localizer.Instance.Format("Log_ScanningSource", p.SourceIndex, p.SourceCount, p.SourcePath ?? ""),
+        PlanProgressKind.ComparingDestination => L("Log_ComparingDest"),
+        PlanProgressKind.ScanningOrphans => L("Log_ScanningOrphans"),
+        _ => ""
+    };
+
+    static string FormatSyncError(SyncError e) => e.Kind switch
+    {
+        SyncErrorKind.Quarantine => Localizer.Instance.Format("Log_QuarantineError", e.RelPath, e.Message),
+        _ => $"{e.RelPath}: {e.Message}"
+    };
+
+    static string FormatOverlap(PathOverlapResult overlap) => overlap.Kind switch
+    {
+        PathOverlapKind.SameDirectory => Localizer.Instance.Format("Error_OverlapSame", overlap.DestPath),
+        PathOverlapKind.DestinationInsideSource => Localizer.Instance.Format("Error_OverlapDestInSrc", overlap.SourcePath),
+        PathOverlapKind.SourceInsideDestination => Localizer.Instance.Format("Error_OverlapSrcInDest", overlap.SourcePath),
+        _ => L("Status_InvalidPaths")
+    };
 
     static string L(string key) => Localizer.Instance[key];
     static string Fmt(long bytes) => ByteFormat.Humanize(bytes);

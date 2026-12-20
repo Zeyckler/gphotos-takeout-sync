@@ -40,15 +40,17 @@ src/
   GPhotosSyncer.Core/   UI-less engine: scan, merge, filter, compare, copy, quarantine
   GPhotosSyncer.Cli/    Console front-end (handy for validation/automation)
   GPhotosSyncer.App/    WinUI 3 app (MVVM) — the portable UI
+tests/
+  GPhotosSyncer.Core.Tests/  xUnit v3 unit tests for the Core engine
 ```
 
 ## Build requirements
 
 - Windows 10 1809+ / 11
-- [.NET 9 SDK](https://dotnet.microsoft.com/download) (the Windows App SDK is pulled in via NuGet automatically; Visual Studio is **not** required)
+- [.NET 10 SDK](https://dotnet.microsoft.com/download) (the Windows App SDK is pulled in via NuGet automatically; Visual Studio is **not** required)
 
 ```powershell
-winget install Microsoft.DotNet.SDK.9
+winget install Microsoft.DotNet.SDK.10
 ```
 
 ## Build the portable app

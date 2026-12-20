@@ -22,6 +22,34 @@ public enum OrphanAction
     Quarantine
 }
 
+public enum OrphanReason
+{
+    InDeletionZone,
+    ProtectedDestOnly,
+    MirrorRequiresAllParts
+}
+
+public enum PlanProgressKind
+{
+    ScanningSource,
+    ComparingDestination,
+    ScanningOrphans
+}
+
+public sealed record PlanProgress(
+    PlanProgressKind Kind,
+    int SourceIndex = 0,
+    int SourceCount = 0,
+    string? SourcePath = null);
+
+public enum SyncErrorKind
+{
+    Copy,
+    Quarantine
+}
+
+public sealed record SyncError(SyncErrorKind Kind, string RelPath, string Message);
+
 public sealed class CopyOp
 {
     public required ScannedFile Source { get; init; }
@@ -35,13 +63,15 @@ public sealed class OrphanOp
     public required string RelPath { get; init; }
     public required long Size { get; init; }
     public required OrphanAction Action { get; init; }
-    public string? Note { get; init; }
+    public OrphanReason Reason { get; init; } = OrphanReason.InDeletionZone;
 }
 
 public sealed class ConflictItem
 {
     public required string RelPath { get; init; }
-    public required string Detail { get; init; }
+    public required long ExistingSize { get; init; }
+    public required long DuplicateSize { get; init; }
+    public string Detail => $"Size mismatch across parts ({ExistingSize} vs {DuplicateSize} bytes).";
 }
 
 /// <summary>Orphans split into the buckets the UI/CLI report (computed once, see <see cref="SyncPlan.CategorizeOrphans"/>).</summary>
@@ -98,5 +128,5 @@ public sealed class SyncResult
     public long CopiedBytes;
     public int Quarantined;
     public long QuarantinedBytes;
-    public List<string> Errors { get; } = new();
+    public List<SyncError> Errors { get; } = new();
 }
